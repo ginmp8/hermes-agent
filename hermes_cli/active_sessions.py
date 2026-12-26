@@ -520,6 +520,8 @@ class ActiveSessionLease:
     state_path: Optional[Path] = None
     lock_path: Optional[Path] = None
     track_liveness: bool = False
+    capacity_active: bool = True
+    capacity_limit: Optional[int] = None
 
     def release(self) -> None:
         if self.released or not self.enabled:
@@ -577,6 +579,7 @@ def _read_live_entries(
 def _lease_entry(
     *, lease_id: str, session_id: str, surface: str,
     metadata: Optional[dict[str, Any]] = None, track_liveness: bool = False,
+    capacity_active: bool = True,
 ) -> dict[str, Any]:
     now = time.time()
     entry: dict[str, Any] = {
@@ -587,6 +590,8 @@ def _lease_entry(
         "process_start_time": _own_start_time(),
         "started_at": now,
         "updated_at": now,
+        # Missing/invalid values in older registries remain capacity-consuming.
+        "capacity_active": capacity_active is not False,
     }
     if track_liveness:
         entry["track_liveness"] = True
@@ -598,6 +603,7 @@ def _lease_entry(
 def try_acquire_active_session(
     *, session_id: str, surface: str, config: Any, metadata: Optional[dict[str, Any]] = None,
     registry_home: str | Path | None = None, track_liveness: bool = False,
+    capacity_active: bool = True,
 ) -> tuple[Optional[ActiveSessionLease], Optional[str]]:
     """Acquire an active-session slot: ``(lease, None)`` or ``(None, ActiveSessionRefusal)``.
 
@@ -623,12 +629,13 @@ def try_acquire_active_session(
 
     entry = _lease_entry(
         lease_id=lease_id, session_id=key, surface=str(surface), metadata=metadata,
-        track_liveness=track_liveness,
+        track_liveness=track_liveness, capacity_active=capacity_active,
     )
     state_path, lock_path = _lease_paths(registry_home=registry_home)
     lease = ActiveSessionLease(
         lease_id=lease_id, session_id=key, surface=str(surface), state_path=state_path,
         lock_path=lock_path, track_liveness=track_liveness,
+        capacity_active=capacity_active is not False, capacity_limit=max_sessions,
     )
     with _FileLock(lock_path):
         # A capacity cap could degrade open; exclusivity cannot: "could not
@@ -656,6 +663,16 @@ def try_acquire_active_session(
             logger.info(log, *args)
             return None, ActiveSessionRefusal(message, reason)
 
+        active_entries = [row for row in entries if row.get("capacity_active") is not False]
+        active_count = len(active_entries)
+        def capacity_refusal():
+            return refuse(
+                active_session_limit_message(active_count, max_sessions, active_entries),
+                MAX_CONCURRENT_SESSIONS,
+                "Active session limit reached: active=%d max=%d surface=%s",
+                active_count, max_sessions, surface,
+            )
+
         # Correctness first, under the same lock that just pruned dead owners.
         for index, existing in enumerate(entries):
             if str(existing.get("session_id") or "") != key:
@@ -665,6 +682,14 @@ def try_acquire_active_session(
             # its own session permanently (pruning only removes entries
             # whose PROCESS is dead). Re-entrancy, not concurrency.
             if _is_same_writer(existing, metadata):
+                # Re-entry must not silently free an executing slot or exceed capacity
+                # when an ownership-only lease transitions to active execution.
+                was_active = existing.get("capacity_active") is not False
+                wants_active = capacity_active is not False
+                if wants_active and not was_active and max_sessions is not None and active_count >= max_sessions:
+                    return capacity_refusal()
+                entry["capacity_active"] = was_active or wants_active
+                lease.capacity_active = entry["capacity_active"]
                 entries[index] = entry
                 _write_entries(state_path, entries)
                 return lease, None
@@ -675,13 +700,8 @@ def try_acquire_active_session(
             )
 
         # Capacity second, and only when an operator asked for one.
-        if max_sessions is not None and len(entries) >= max_sessions:
-            return refuse(
-                active_session_limit_message(len(entries), max_sessions, entries),
-                MAX_CONCURRENT_SESSIONS,
-                "Active session limit reached: active=%d max=%d surface=%s",
-                len(entries), max_sessions, surface,
-            )
+        if capacity_active is not False and max_sessions is not None and active_count >= max_sessions:
+            return capacity_refusal()
         entries.append(entry)
         _write_entries(state_path, entries)
 
@@ -735,15 +755,21 @@ def transfer_active_session(
             return False
         entries = loaded[1]
         own = next((e for e in entries if str(e.get("lease_id") or "") == lease.lease_id), None)
+        if any(e is not own and str(e.get("session_id") or "") == new_session_id for e in entries):
+            return False
         if own is not None:
             own["session_id"] = new_session_id
             own["updated_at"] = time.time()
             if metadata:
                 own["metadata"] = _clean_metadata(metadata)
         elif lease.track_liveness:
+            if lease.capacity_active and lease.capacity_limit is not None and sum(
+                e.get("capacity_active") is not False for e in entries
+            ) >= lease.capacity_limit:
+                return False
             entries.append(_lease_entry(
                 lease_id=lease.lease_id, session_id=new_session_id, surface=lease.surface,
-                metadata=metadata, track_liveness=True,
+                metadata=metadata, track_liveness=True, capacity_active=lease.capacity_active,
             ))
         else:
             return False

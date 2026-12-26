@@ -932,6 +932,13 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             return True
         try:
             from hermes_cli.active_sessions import format_refusal_stderr, try_acquire_active_session
+            from hermes_cli.gateway_session_store import GatewaySessionStore
+
+            # This process is an owner/viewer for a real gateway session. The gateway's
+            # first turn takes the capacity claim; a local store or a failed store setup
+            # still executes here and therefore consumes capacity in the usual way.
+            store = getattr(self, "_session_db", None)
+            gateway_proxy = isinstance(store, GatewaySessionStore) and bool(store)
 
             lease, message = try_acquire_active_session(
                 session_id=self.session_id,
@@ -940,10 +947,11 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
                 # Writer identity: a re-claim by this process replaces its own entry.
                 # See #94595.
                 metadata={"live_session_id": str(self.session_id)},
+                capacity_active=not gateway_proxy,
             )
         except Exception as exc:
-            logger.warning("Failed to claim active session slot: %s", exc)
-            return True
+            logger.warning("Failed to claim active session slot: %s", type(exc).__name__)
+            return False
         if message:
             print(format_refusal_stderr(message), file=sys.stderr) if stderr else self._console_print(f"[bold red]{message}[/]")
             return False

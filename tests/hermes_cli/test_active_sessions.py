@@ -43,6 +43,86 @@ def test_resolve_max_concurrent_sessions_values():
     assert active_sessions.resolve_max_concurrent_sessions({"max_concurrent_sessions": "many"}) is None
 
 
+def test_ownership_only_rows_do_not_consume_capacity_but_still_fence_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    cfg = {"max_concurrent_sessions": 1}
+    proxy, error = active_sessions.try_acquire_active_session(
+        session_id="proxy-session", surface="cli", config=cfg,
+        metadata={"live_session_id": "proxy-session"}, capacity_active=False,
+    )
+    assert error is None and proxy is not None
+    row = active_sessions._read_entries(active_sessions._state_path())[0]
+    assert row["capacity_active"] is False
+
+    # Same writer can re-claim without converting its ownership marker into a slot.
+    again, error = active_sessions.try_acquire_active_session(
+        session_id="proxy-session", surface="cli", config=cfg,
+        metadata={"live_session_id": "proxy-session"}, capacity_active=False,
+    )
+    assert error is None and again is not None
+    assert active_sessions._read_entries(active_sessions._state_path())[0]["capacity_active"] is False
+
+    executing, error = active_sessions.try_acquire_active_session(
+        session_id="backend-session", surface="gateway", config=cfg,
+    )
+    assert error is None and executing is not None
+    blocked, refusal = active_sessions.try_acquire_active_session(
+        session_id="second-session", surface="gateway", config=cfg,
+    )
+    assert blocked is None and refusal.reason == active_sessions.MAX_CONCURRENT_SESSIONS
+    duplicate, refusal = active_sessions.try_acquire_active_session(
+        session_id="proxy-session", surface="gateway", config=cfg,
+        metadata={"live_session_id": "different-writer"},
+    )
+    assert duplicate is None and refusal.reason == active_sessions.SESSION_NOT_OWNED
+
+    proxy.release()
+    executing.release()
+    retry, error = active_sessions.try_acquire_active_session(
+        session_id="second-session", surface="gateway", config=cfg,
+    )
+    assert error is None and retry is not None
+    for lease in (again, retry):
+        lease.release()
+
+
+def test_capacity_marker_survives_lease_transfer(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    lease, refusal = active_sessions.try_acquire_active_session(
+        session_id="before", surface="cli", config={"max_concurrent_sessions": 1},
+        metadata={"live_session_id": "writer"}, capacity_active=False, track_liveness=True,
+    )
+    assert refusal is None and lease is not None
+    assert active_sessions.transfer_active_session(
+        lease, session_id="after", metadata={"live_session_id": "writer"},
+    )
+    row = active_sessions._read_entries(active_sessions._state_path())[0]
+    assert row["session_id"] == "after" and row["capacity_active"] is False
+    active_sessions._write_entries(active_sessions._state_path(), [])
+    assert active_sessions.transfer_active_session(
+        lease, session_id="recovered", metadata={"live_session_id": "writer"},
+    )
+    row = active_sessions._read_entries(active_sessions._state_path())[0]
+    assert row["session_id"] == "recovered" and row["capacity_active"] is False
+    lease.release()
+
+
+def test_legacy_and_malformed_capacity_markers_count_as_active(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    path = active_sessions._state_path()
+    active_sessions._write_entries(path, [
+        {"lease_id": "legacy", "session_id": "legacy-session", "surface": "cli",
+         "pid": os.getpid(), "started_at": time.time(), "updated_at": time.time()},
+        {"lease_id": "malformed", "session_id": "malformed-session", "surface": "cli",
+         "pid": os.getpid(), "started_at": time.time(), "updated_at": time.time(),
+         "capacity_active": "false"},
+    ])
+    lease, refusal = active_sessions.try_acquire_active_session(
+        session_id="new-session", surface="gateway", config={"max_concurrent_sessions": 1},
+    )
+    assert lease is None and refusal.reason == active_sessions.MAX_CONCURRENT_SESSIONS
+
+
 
 
 
@@ -775,3 +855,41 @@ def test_snapshot_prunes_after_lock_release_and_keeps_concurrent_lease(tmp_path,
     assert [e["lease_id"] for e in live] == ["live-1"]
     persisted = active_sessions._read_entries(state_path, strict=True)
     assert sorted(e["lease_id"] for e in persisted) == ["live-1", "new-1"]
+
+
+def test_proxy_promotion_and_recovery_never_exceed_capacity(tmp_path, monkeypatch):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path / '.hermes'))
+    cfg = {'max_concurrent_sessions': 1}
+    backend, refusal = active_sessions.try_acquire_active_session(
+        session_id='backend', surface='gateway', config=cfg,
+        metadata={'live_session_id': 'backend'}, track_liveness=True,
+    )
+    assert backend is not None and refusal is None
+    proxy, refusal = active_sessions.try_acquire_active_session(
+        session_id='proxy', surface='cli', config=cfg,
+        metadata={'live_session_id': 'proxy'}, capacity_active=False,
+    )
+    assert proxy is not None and refusal is None
+    promoted, refusal = active_sessions.try_acquire_active_session(
+        session_id='proxy', surface='cli', config=cfg,
+        metadata={'live_session_id': 'proxy'}, capacity_active=True,
+    )
+    assert promoted is None and refusal.reason == active_sessions.MAX_CONCURRENT_SESSIONS
+    assert not active_sessions.transfer_active_session(backend, session_id='proxy')
+    path = active_sessions._state_path()
+    active_sessions._write_entries(path, [row for row in active_sessions._read_entries(path)
+                                         if row['lease_id'] != backend.lease_id])
+    other, refusal = active_sessions.try_acquire_active_session(
+        session_id='other', surface='gateway', config=cfg,
+    )
+    assert other is not None and refusal is None
+    assert not active_sessions.transfer_active_session(backend, session_id='recovered')
+    other.release()
+    promoted, refusal = active_sessions.try_acquire_active_session(
+        session_id='proxy', surface='cli', config=cfg,
+        metadata={'live_session_id': 'proxy'}, capacity_active=True,
+    )
+    assert promoted is not None and refusal is None
+    backend.release()
+    promoted.release()
+    proxy.release()

@@ -623,8 +623,10 @@ class GatewayBusySessionMixin:
                 },
             )
         except Exception as exc:
-            logger.warning("Failed to claim active session slot: %s", exc)
-            return None, None
+            from hermes_cli.active_sessions import ActiveSessionRefusal, SESSION_COORDINATION_UNAVAILABLE
+            logger.warning("Failed to claim active session slot: %s", type(exc).__name__)
+            return None, ActiveSessionRefusal("Hermes could not verify session ownership; no turn was started.",
+                                              SESSION_COORDINATION_UNAVAILABLE)
 
     @staticmethod
     def _agent_has_active_subagents(running_agent: Any) -> bool:

@@ -1070,8 +1070,9 @@ memory:
 # unlimited concurrent sessions. When the limit is reached, new sessions get a
 # clean error while existing active sessions keep their normal behavior. This
 # top-level key takes precedence over gateway.max_concurrent_sessions. The cap
-# is a best-effort single-host/profile runtime guard; Hermes fails open if the
-# local runtime lease registry cannot be read or locked.
+# is a single-host/profile runtime guard. A gateway-backed CLI holds an ownership
+# lease without taking a second capacity slot; the executing backend takes the slot.
+# New CLI/gateway claims fail closed if the local lease registry cannot be verified.
 max_concurrent_sessions: null
 
 # When true, group/channel chats use one session per participant when the platform

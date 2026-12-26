@@ -325,11 +325,13 @@ def _render_sessions(ctx):
             held = active_session_registry_snapshot()
         except Exception:
             held = []
-        _kv("Slots:", color(f"{len(held)}/{cap} in use", Colors.YELLOW if len(held) >= cap else Colors.GREEN))
+        active = sum(entry.get("capacity_active") is not False for entry in held)
+        _kv("Slots:", color(f"{active}/{cap} in use", Colors.YELLOW if active >= cap else Colors.GREEN))
         now = time.time()
         for entry in sorted(held, key=lambda e: e.get("started_at") or 0):
             age = format_age(now - float(entry.get("started_at") or now))
-            print(f"                {entry.get('surface') or 'unknown':<17} {entry.get('session_id') or '?':<24} {age}")
+            owner_only = " (ownership only)" if entry.get("capacity_active") is False else ""
+            print(f"                {entry.get('surface') or 'unknown':<17} {entry.get('session_id') or '?':<24} {age}{owner_only}")
 
 
 def _render_deep(ctx):
