@@ -21,10 +21,19 @@ from typing import Any, Iterator, MutableMapping, Optional
 from urllib.parse import urljoin, urlsplit
 from agent.async_utils import consume_detached_task_result
 from gateway.platforms.event import MessageEvent
+from gateway.platforms.webhook_replay import claim_receipt
 from hermes_cli.sizefmt import format_bytes
 from utils import atomic_json_write, publish_new_file
 
 logger = logging.getLogger(__name__)
+
+
+def claim_slack_peer_message(home: Path, team: str, channel: str, ts: str) -> bool:
+    """Keep peer receipts independent of webhook traffic and its eviction policy."""
+    identity = json.dumps([str(home), team, channel, ts]).encode()
+    key = hashlib.sha256(identity).hexdigest()
+    return claim_receipt(home / "slack_peer_replay_receipts.json", key, time.time(), 48 * 3600,
+                         capacity=4096, evict=False).fresh
 
 
 class MessageDeduplicator:

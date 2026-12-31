@@ -11,6 +11,7 @@ We mock the slack modules at import time to avoid collection errors.
 import asyncio
 import contextlib
 import importlib
+import json
 from importlib.machinery import PathFinder
 import os
 import socket
@@ -21,6 +22,8 @@ from unittest.mock import AsyncMock, MagicMock, patch, call
 
 import pytest
 
+from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
+from gateway.bot_loop_guard import BotLoopGuard, BotLoopGuardSettings
 from agent import secret_scope
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.run import GatewayRunner
@@ -191,6 +194,10 @@ def _fake_create_task(coro):
 
 @pytest.fixture()
 def adapter():
+    return _make_adapter()
+
+
+def _make_adapter():
     config = PlatformConfig(enabled=True, token="***")
     a = SlackAdapter(config)
     # Mock the Slack app client
@@ -5561,6 +5568,10 @@ class TestNonConversationalSubtypeAllowlist:
 
 @pytest.fixture
 def exact_peer(adapter):
+    return _configure_peer(adapter)
+
+
+def _configure_peer(adapter):
     adapter.config.extra.update(allow_bots="mentions", allowed_channels=["C00000001"],
                                 allowed_peer_bot_ids=["U00000002"])
     adapter._team_clients["T00000001"] = adapter._app.client
@@ -5798,3 +5809,135 @@ async def test_exact_peer_concurrent_companions(adapter, peer_mention_body, exac
         adapter._handle_slack_message(peer_mention_body["event"], peer_mention_body))
     adapter.handle_message.assert_awaited_once()
     assert adapter.handle_message.call_args.args[0].source.is_bot
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_exact_peer_restart(adapter, exact_peer, peer_mention_body, concurrent):
+    message = dict(peer_mention_body, event_id="Ev1", event=exact_peer)
+    mention = dict(peer_mention_body, event_id="Ev2")
+    if not concurrent:
+        await adapter._handle_slack_message(exact_peer, message)
+        adapter.handle_message.assert_awaited_once()
+    other = _make_adapter()
+    _configure_peer(other)
+    replay = other._handle_slack_message(mention["event"], mention)
+    if concurrent:
+        await asyncio.gather(adapter._handle_slack_message(exact_peer, message), replay)
+    else:
+        await replay
+    assert adapter.handle_message.await_count + other.handle_message.await_count == 1
+    raw = (get_hermes_home() / "slack_peer_replay_receipts.json").read_text()
+    assert len(json.loads(raw)) == 1
+    assert all(value not in raw for value in exact_peer.values())
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_scope(adapter, exact_peer, tmp_path):
+    adapter.config.extra["allowed_channels"].append("C00000002")
+    await adapter._handle_slack_message(exact_peer)
+    await adapter._handle_slack_message(dict(exact_peer, channel="C00000002"))
+    assert adapter.handle_message.await_count == 2
+    team = "T00000002"
+    adapter._team_clients[team] = adapter._app.client
+    adapter._team_bot_user_ids[team] = adapter._bot_user_id
+    adapter._app.client.users_info.side_effect = lambda user: {"ok": True, "user": {
+        "id": user, "team_id": team, "is_bot": True}}
+    await adapter._handle_slack_message(dict(exact_peer, team=team))
+    assert adapter.handle_message.await_count == 3
+    home = tmp_path / "profiles" / "second"
+    home.mkdir(parents=True)
+    token = set_hermes_home_override(home)
+    try:
+        other = _make_adapter()
+        other.set_owner_profile("second")
+        _configure_peer(other)
+    finally:
+        reset_hermes_home_override(token)
+    await other._handle_slack_message(exact_peer)
+    other.handle_message.assert_awaited_once()
+    assert (home / "slack_peer_replay_receipts.json").is_file()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["full", "corrupt", "unwritable"])
+async def test_exact_peer_storage_failure(adapter, exact_peer, failure):
+    path = get_hermes_home() / "slack_peer_replay_receipts.json"
+    if failure == "unwritable":
+        with patch("gateway.platforms.webhook_replay.atomic_json_write", side_effect=PermissionError) as write:
+            await adapter._handle_slack_message(exact_peer)
+            write.assert_called_once()
+        assert not path.exists()
+    else:
+        raw = "{" if failure == "corrupt" else json.dumps({f"{i:064x}": time.time() for i in range(4096)})
+        path.write_text(raw)
+        await adapter._handle_slack_message(exact_peer)
+        assert path.read_text() == raw
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_uncertain_handoff_and_expiry(adapter, exact_peer):
+    adapter.handle_message.side_effect = RuntimeError("handoff interrupted")
+    with pytest.raises(RuntimeError, match="handoff interrupted"):
+        await adapter._handle_slack_message(exact_peer)
+    other = _make_adapter()
+    _configure_peer(other)
+    await other._handle_slack_message(exact_peer)
+    other.handle_message.assert_not_awaited()
+    path = get_hermes_home() / "slack_peer_replay_receipts.json"
+    receipts = json.loads(path.read_text())
+    path.write_text(json.dumps({k: t - 48 * 3600 for k, t in receipts.items()}))
+    await other._handle_slack_message(exact_peer)
+    other.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_early_denial_then_valid(adapter, exact_peer, peer_mention_body):
+    adapter._early_reject_unauthorized.side_effect = [True, False]
+    await adapter._handle_slack_message(exact_peer)
+    adapter.handle_message.assert_not_awaited()
+    await adapter._handle_slack_message(peer_mention_body["event"], peer_mention_body)
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_reciprocal_guard(adapter, exact_peer, monkeypatch):
+    monkeypatch.setenv("SLACK_ALLOW_ALL_USERS", "true")
+    other = _make_adapter()
+    _configure_peer(other)
+    a, b = adapter._bot_user_id, exact_peer["user"]
+    other._team_bot_user_ids[exact_peer["team"]] = other._bot_user_id = b
+    other.config.extra["allowed_peer_bot_ids"] = [a]
+
+    async def passthrough(event, source):
+        return event
+
+    def receiver(bot):
+        runner = object.__new__(GatewayRunner)
+        runner.adapters = {Platform.SLACK: bot}
+        runner._scale_to_zero_note_real_inbound = lambda: None
+        runner._hm_pre_gateway_dispatch_hook = passthrough
+        runner._bot_loop_guard = BotLoopGuard(settings=BotLoopGuardSettings)
+        return runner
+
+    left, right = receiver(adapter), receiver(other)
+
+    async def deliver(bot, runner, sender, n, expected):
+        text = f"<@{bot._bot_user_id}> turn {n}"
+        event = dict(exact_peer, user=sender, ts=f"1720000000.{n:06d}", text=text)
+        bot.handle_message.reset_mock()
+        await bot._handle_slack_message(event)
+        bot.handle_message.assert_awaited_once()
+        incoming = bot.handle_message.call_args.args[0]
+        assert incoming.source.is_bot is (sender in (a, b))
+        assert incoming.text.strip() == f"turn {n}"
+        assert (await runner._hm_admit_event(incoming) is not None) is expected
+        if expected:
+            runner._note_bot_reply(incoming.source)
+
+    await deliver(adapter, left, b, 1, True)
+    await deliver(other, right, a, 2, True)
+    await deliver(adapter, left, b, 3, False)
+    await deliver(adapter, left, "W00000004", 4, True)
+    await deliver(adapter, left, b, 5, True)

@@ -49,7 +49,9 @@ from gateway.platforms._shared import (
     platform_gate_env as _scoped_gate_env, request_never_left, send_error
 )
 from gateway.platforms.base_log_safety import safe_url_for_log
+from hermes_constants import get_hermes_home
 from gateway.platforms.helpers import (
+    claim_slack_peer_message,
     MessageDeduplicator, authorization_ready, clarify_text_with_choices, inline_document_text, skipped_attachment_notice,
     capped_attachment_notice)
 from plugins.platforms.slack.adapter_config_readers import (
@@ -1069,6 +1071,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.SLACK)
+        # Construction runs under the receiving profile, callbacks can inherit a routed scope.
+        self._receiving_home = get_hermes_home()
         self._app: Optional[Any] = None
         self._handler: Optional[Any] = None
         self._socket_mode_task: Optional[asyncio.Task] = None
@@ -4697,7 +4701,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # Neither companion may consume the shared timestamp before peer verification.
         defer_claim = event.get("type") in ("message", "app_mention") and self._peer_acl_enabled()
         event_id = self._workspace_event_id(dedup_team_id, event_ts) if event_ts else ""
-        if event_id and (self._dedup.contains(event_id) if defer_claim else self._dedup.is_duplicate(event_id)):
+        if event_id and not defer_claim and self._dedup.is_duplicate(event_id):
             return None
         channel_id = event.get("channel", "")
         if self._is_ignored_channel(channel_id):
@@ -4737,7 +4741,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             elif self._event_declares_bot_sender(event):
                 return None
             # Another delivery may have claimed it during users.info.
-            if defer_claim and self._dedup.is_duplicate(event_id):
+            if defer_claim and not bot and self._dedup.is_duplicate(event_id):
                 return None
         elif await self._drop_bot_sender(event):
             return None
@@ -4807,6 +4811,21 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             and not self._slack_thread_require_mention()):
             self._register_mentioned_thread(thread_ts, team_id=team_id)
         return text, original_text, command_probe_text, is_command_text
+
+    async def _claim_peer_message(self, team_id: str, channel_id: str, ts: str) -> bool:
+        # Unlike the edit guard, never release this receipt after an uncertain handoff.
+        peer_key = f"peer:{team_id}:{channel_id}:{ts}"
+        if self._dedup.contains(peer_key):
+            return False
+        try:
+            fresh = await asyncio.to_thread(
+                claim_slack_peer_message, self._receiving_home, team_id, channel_id, ts)
+        except OSError:
+            logger.warning("[Slack] Peer replay ledger unavailable, refusing message")
+            return False
+        if fresh:
+            self._dedup.is_duplicate(peer_key)
+        return fresh
 
     async def _handle_slack_message_impl(self, event: dict, payload: Optional[dict] = None) -> None:
         """Handle an incoming Slack message event."""
@@ -4908,7 +4927,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # before the slow enrichment awaits. Claiming before the filters would let an ignored
         # original block a later "@bot" edit from summoning the bot.
         _claim_ts = str(event.get("ts") or "")
-        if _claim_ts:
+        if _claim_ts and not strict_peer:
             self._remember_processed_message_ts(_claim_ts)
         if is_mentioned:
             text, original_text, command_probe_text, is_command_text = self._apply_bot_mention(
@@ -4935,6 +4954,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 addressed=is_one_to_one_dm or is_mentioned or is_command_text or force_process))
         if strict_peer:
             msg_event.allow_gateway_control = False
+            if not await self._claim_peer_message(team_id, channel_id, ts):
+                return
         # React only when directly addressed; MPIMs are shared, so they need a
         # mention like any channel.
         if (is_one_to_one_dm or is_mentioned) and self._reactions_enabled():
@@ -4946,7 +4967,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             msg_event.text = (
                 f"[Slack app context: user is viewing channel {context_channel_id}]\n\n"
                 f"{msg_event.text}")
-        if ts:
+        if ts and not strict_peer:
             self._remember_processed_message_ts(ts)
         await self.handle_message(msg_event)
 
@@ -6815,7 +6836,6 @@ def _load_slack_bot_tokens(raw_token: str, *, quiet: bool) -> list[str]:
     order). ``quiet`` (standalone): no permission warning / per-token INFO; failures swallowed."""
     tokens = [t.strip() for t in raw_token.split(",") if t.strip()]
     try:
-        from hermes_constants import get_hermes_home
         tokens_file = get_hermes_home() / "slack_tokens.json"
         present = tokens_file.exists()
     except Exception:
@@ -7107,7 +7127,6 @@ def _write_slack_manifest_and_instruct() -> None:
     from hermes_cli.cli_output import print_info, print_success, print_warning
     try:
         from hermes_cli.slack_cli import _build_full_manifest
-        from hermes_constants import get_hermes_home
         manifest = _build_full_manifest(
             bot_name="Hermes", bot_description="Your Hermes agent on Slack")
         target = _Path(get_hermes_home()) / "slack-manifest.json"
