@@ -17,6 +17,7 @@ import threading
 import time
 import unicodedata
 from pathlib import Path
+from time import time_ns as _peer_time_ns
 from typing import Any, Iterator, MutableMapping, Optional
 from urllib.parse import urljoin, urlsplit
 from agent.async_utils import consume_detached_task_result
@@ -28,12 +29,36 @@ from utils import atomic_json_write, publish_new_file
 logger = logging.getLogger(__name__)
 
 
+_PEER_MAX_AGE = 48 * 3600
+_PEER_FUTURE_SKEW = 60
+# A message accepted ahead of local time stays eligible beyond 48h from receipt.
+_PEER_RECEIPT_TTL = _PEER_MAX_AGE + _PEER_FUTURE_SKEW + 1
+
+
+class _PeerOutsideWindow(Exception):
+    pass
+
+
 def claim_slack_peer_message(home: Path, team: str, channel: str, ts: str) -> bool:
     """Keep peer receipts independent of webhook traffic and its eviction policy."""
+    if not isinstance(ts, str) or not re.fullmatch(r"(?:0|[1-9][0-9]{0,9})[.][0-9]{6}", ts):
+        return False
+    event_us = int(ts.replace(".", ""))
+
+    def claim_time() -> float:
+        now_us = _peer_time_ns() // 1000
+        age_us = now_us - event_us
+        if not -_PEER_FUTURE_SKEW * 1_000_000 <= age_us < _PEER_MAX_AGE * 1_000_000:
+            raise _PeerOutsideWindow
+        return now_us / 1_000_000
+
     identity = json.dumps([str(home), team, channel, ts]).encode()
     key = hashlib.sha256(identity).hexdigest()
-    return claim_receipt(home / "slack_peer_replay_receipts.json", key, time.time(), 48 * 3600,
-                         capacity=4096, evict=False).fresh
+    try:
+        return claim_receipt(home / "slack_peer_replay_receipts.json", key, claim_time,
+                             _PEER_RECEIPT_TTL, capacity=4096, evict=False).fresh
+    except _PeerOutsideWindow:
+        return False
 
 
 class MessageDeduplicator:

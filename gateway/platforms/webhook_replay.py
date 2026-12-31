@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -85,10 +86,15 @@ def claim(home: Path, route: str, delivery_id: str, now: float, ttl: float) -> R
                          capacity=MAX_RECEIPTS, evict=True)
 
 
-def claim_receipt(path: Path, key: str, now: float, ttl: float, *, capacity: int, evict: bool) -> Receipt:
+def claim_receipt(path: Path, key: str, now: float | Callable[[], float], ttl: float, *,
+                  capacity: int, evict: bool) -> Receipt:
     """Serialize read/check/replace within the single gateway process."""
     with _lock:
-        receipts = {k: t for k, t in _read(path).items() if now - t < ttl}
+        stored = _read(path)
+        # Time-sensitive callers validate after waiting for the lock and disk read.
+        if callable(now):
+            now = now()
+        receipts = {k: t for k, t in stored.items() if now - t < ttl}
         if key in receipts:
             return Receipt(fresh=False, at=receipts[key])
         if not evict and len(receipts) >= capacity:

@@ -5567,7 +5567,13 @@ class TestNonConversationalSubtypeAllowlist:
 
 
 @pytest.fixture
-def exact_peer(adapter):
+def peer_clock():
+    with patch("gateway.platforms.helpers._peer_time_ns", return_value=1_720_000_000_000_011_000) as clock:
+        yield clock
+
+
+@pytest.fixture
+def exact_peer(adapter, peer_clock):
     return _configure_peer(adapter)
 
 
@@ -5861,7 +5867,7 @@ async def test_exact_peer_scope(adapter, exact_peer, tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["full", "corrupt", "unwritable"])
-async def test_exact_peer_storage_failure(adapter, exact_peer, failure):
+async def test_exact_peer_storage_failure(adapter, exact_peer, failure, peer_clock):
     path = get_hermes_home() / "slack_peer_replay_receipts.json"
     if failure == "unwritable":
         with patch("gateway.platforms.webhook_replay.atomic_json_write", side_effect=PermissionError) as write:
@@ -5869,7 +5875,7 @@ async def test_exact_peer_storage_failure(adapter, exact_peer, failure):
             write.assert_called_once()
         assert not path.exists()
     else:
-        raw = "{" if failure == "corrupt" else json.dumps({f"{i:064x}": time.time() for i in range(4096)})
+        raw = "{" if failure == "corrupt" else json.dumps({f"{i:064x}": peer_clock.return_value // 10**9 for i in range(4096)})
         path.write_text(raw)
         await adapter._handle_slack_message(exact_peer)
         assert path.read_text() == raw
@@ -5877,7 +5883,7 @@ async def test_exact_peer_storage_failure(adapter, exact_peer, failure):
 
 
 @pytest.mark.asyncio
-async def test_exact_peer_uncertain_handoff_and_expiry(adapter, exact_peer):
+async def test_exact_peer_uncertain_handoff_and_expiry(adapter, exact_peer, peer_clock):
     adapter.handle_message.side_effect = RuntimeError("handoff interrupted")
     with pytest.raises(RuntimeError, match="handoff interrupted"):
         await adapter._handle_slack_message(exact_peer)
@@ -5886,10 +5892,60 @@ async def test_exact_peer_uncertain_handoff_and_expiry(adapter, exact_peer):
     await other._handle_slack_message(exact_peer)
     other.handle_message.assert_not_awaited()
     path = get_hermes_home() / "slack_peer_replay_receipts.json"
-    receipts = json.loads(path.read_text())
-    path.write_text(json.dumps({k: t - 48 * 3600 for k, t in receipts.items()}))
+    peer_clock.return_value += 173_000 * 10**9
+    await other._handle_slack_message(dict(exact_peer, ts="1720173000.000011"))
+    other.handle_message.assert_awaited_once()
+    assert len(json.loads(path.read_text())) == 1
     await other._handle_slack_message(exact_peer)
     other.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ts", [
+    "1719827200.000010", "1719827200.000011", "1720000060.000012",
+    "01720000000.000001", "1720000000.0000010", "1720000000.00001",
+    "1720000000.00000１", "9" * 100 + ".000001",
+])
+async def test_exact_peer_invalid_time(adapter, exact_peer, ts):
+    await adapter._handle_slack_message(dict(exact_peer, ts=ts))
+    adapter.handle_message.assert_not_awaited()
+    assert not (get_hermes_home() / "slack_peer_replay_receipts.json").exists()
+    await adapter._handle_slack_message(dict(exact_peer, user="W00000004", ts="1719827200.000011"))
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_late_expiry(adapter, exact_peer, peer_clock):
+    build = adapter._build_message_event
+
+    async def delayed(*args, **kwargs):
+        result = await build(*args, **kwargs)
+        peer_clock.return_value += 1000
+        return result
+
+    adapter._build_message_event = delayed
+    await adapter._handle_slack_message(dict(exact_peer, ts="1719827200.000012"))
+    adapter.handle_message.assert_not_awaited()
+    await adapter._handle_slack_message(dict(exact_peer, ts="1719827200.000014"))
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_future_receipt(adapter, exact_peer, peer_clock, peer_mention_body):
+    ts = "1720000060.000011"
+    peer_mention_body["event"].update(ts=ts, event_ts=ts)
+    peer_clock.return_value -= 1000
+    await adapter._handle_slack_message(peer_mention_body["event"], peer_mention_body)
+    adapter.handle_message.assert_not_awaited()
+    peer_clock.return_value += 1000
+    event = dict(exact_peer, ts=ts)
+    await adapter._handle_slack_message(event)
+    adapter.handle_message.assert_awaited_once()
+    peer_clock.return_value += 172_859 * 10**9
+    other = _make_adapter()
+    _configure_peer(other)
+    await other._handle_slack_message(event)
+    other.handle_message.assert_not_awaited()
 
 
 @pytest.mark.asyncio
