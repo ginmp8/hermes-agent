@@ -777,6 +777,31 @@ How `mentions` mode gates:
 
 For strict multi-bot deployments, pair with `require_mention: true` and `strict_mention: true` — see the smoke-check profile below.
 
+#### Restrict peers by bot user ID
+
+Set this on the profile that owns the Slack connection. Omit `allowed_peer_bot_ids` to keep the existing `allow_bots` behavior.
+
+```yaml
+platforms:
+  slack:
+    extra:
+      allow_bots: mentions
+      allowed_channels: ["C00000001"]
+      allowed_peer_bot_ids: ["U00000002"]
+```
+
+Use a YAML list of exact Slack **bot user IDs** (`U…` or `W…`) verified in the receiving workspace. Handles, bot IDs (`B…`), app IDs (`A…`) and wildcards are invalid. An empty or malformed list, any mode except `mentions`, or no allowed channel blocks all peers. The existing channel allowlist also applies to people.
+
+Peers can send a new message in a listed `C…` channel with a native mention of this workspace’s Hermes bot. Custom phrases, previous mentions, edits, DMs, files, attachments, reactions, actions and commands do not qualify. This mode requires `users:read` to distinguish bots from people. If Slack cannot verify the sender, Hermes drops the event, including human events during a lookup failure. Verified people retain the usual authorization rules.
+
+Keep `gateway.bot_loop_guard.enabled` on for reciprocal mentions. By default, after Hermes replies to a bot, another message from that bot in the same conversation is suppressed within the chain. A human message resets the chain. The guard is in memory and can be disabled. With it off, two bots can keep generating new messages and spending tokens.
+
+Only verified direct peers on the opt-in list get this time check. At receipt claim, Hermes compares Slack’s message `ts` with the gateway wall clock in integer microseconds. It requires 1–10 ASCII digits for Unix seconds (no leading zeros), a dot and exactly six fractional digits. Messages must be less than 48 hours old and at most 60 seconds ahead.
+
+With the peer list enabled, the receiving profile keeps up to 4,096 receipts in `slack_peer_replay_receipts.json`, separate from webhooks. Each stores a hash of the profile home, workspace, channel and message timestamp plus the receipt time. Both Slack event types share a receipt. Hermes refuses new peer messages if the ledger is unreadable, unwritable or full of unexpired receipts. Receipts expire after 48 hours plus 60 seconds of skew and one safety second and are pruned on the next successful write.
+
+This gives at-most-once handoff within that window on one gateway, including across restarts. A crash after recording a receipt but before handoff can lose a message. A failed handoff keeps its receipt. Send a new message to retry. After receipt expiry the message itself is too old to replay. This finite guarantee assumes a synchronized clock and does not cover arbitrary clock rollback.
+
 ### Treating your own app's user-token posts as human (`api_human_users`)
 
 A message posted through the Web API with a **user token** (`xoxp-`) is

@@ -957,6 +957,13 @@ class GatewayAuthorizationMixin:
         chat_type_norm = str(source.chat_type or "").strip().lower()
         is_group = chat_type_norm in _GROUP_CHAT_TYPES
         is_group_or_forum = chat_type_norm in _GROUP_FORUM_TYPES
+        # A configured peer restriction is a veto before chat, pairing and human grants.
+        if getattr(source, "is_bot", False):
+            adapter = self._delivery_adapter_for(source)
+            if "allowed_peer_bot_ids" in _adapter_config_extra(adapter):
+                check = getattr(adapter, "peer_bot_allowed", None)
+                if not callable(check) or check(source.user_id, source.chat_id, chat_type_norm) is not True:
+                    return False
         if self._chat_scoped_grant(source, adapter_profile, is_group, allow_adapter_delegation):
             return True
         user_id = source.user_id

@@ -165,7 +165,8 @@ class SlackVaultCodeMixin:
         user_id = str(((body or {}).get("user") or {}).get("id") or "")
         team_id = self._event_team_id({}, body or {}, install_set=getattr(self, "_team_clients", None))
         card = self._live_vault_code_card(token)
-        if card is None or not self._vault_code_author_matches(card, user_id, team_id):
+        if (card is None or not self._vault_code_author_matches(card, user_id, team_id)
+                or not await self._human_only(user_id, "", team_id)):
             key = "platform.shared.vault_code.ended" if card is None else "platform.shared.vault_code.not_author"
             await ack(response_action="errors", errors={_BLOCK_ID: t(key)})
             return

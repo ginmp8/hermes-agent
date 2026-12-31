@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -81,15 +82,26 @@ def claim(home: Path, route: str, delivery_id: str, now: float, ttl: float) -> R
     Raises ``OSError`` (``LedgerUnavailable`` for an unreadable ledger) when the receipt cannot be
     read or persisted, so the caller refuses (retryable) rather than firing an effect a restart
     could repeat."""
-    path = Path(home) / LEDGER_FILENAME
-    key = _key(route, delivery_id)
+    return claim_receipt(Path(home) / LEDGER_FILENAME, _key(route, delivery_id), now, ttl,
+                         capacity=MAX_RECEIPTS, evict=True)
+
+
+def claim_receipt(path: Path, key: str, now: float | Callable[[], float], ttl: float, *,
+                  capacity: int, evict: bool) -> Receipt:
+    """Serialize read/check/replace within the single gateway process."""
     with _lock:
-        receipts = {k: t for k, t in _read(path).items() if now - t < ttl}
+        stored = _read(path)
+        # Time-sensitive callers validate after waiting for the lock and disk read.
+        if callable(now):
+            now = now()
+        receipts = {k: t for k, t in stored.items() if now - t < ttl}
         if key in receipts:
             return Receipt(fresh=False, at=receipts[key])
+        if not evict and len(receipts) >= capacity:
+            raise LedgerUnavailable("Replay receipt ledger is full")
         receipts[key] = now
-        if len(receipts) > MAX_RECEIPTS:
-            receipts = dict(sorted(receipts.items(), key=lambda kv: kv[1])[-MAX_RECEIPTS:])
+        if len(receipts) > capacity:
+            receipts = dict(sorted(receipts.items(), key=lambda kv: kv[1])[-capacity:])
         atomic_json_write(path, receipts, indent=None, mode=0o600)
         return Receipt(fresh=True, at=now)
 
