@@ -202,6 +202,7 @@ def _slack_response_payload(response: Any) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+_SLACK_USER_ID = re.compile(r"[UW][A-Z0-9]{8,}")
 _SLACK_SPECIAL_MENTION_RE = re.compile(r"<!(?:everyone|channel|here)(?:\|[^>\n]*)?>", re.IGNORECASE)
 
 # Thread-root images delivered on a mid-thread cold start; other messages' files
@@ -1711,6 +1712,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             async def _wrapped(ack, body, action):
                 user, channel = body.get("user") or {}, body.get("channel") or {}
                 team_id = self._event_team_id({}, body, install_set=getattr(self, "_team_clients", None))
+                if not await self._human_only(user.get("id"), channel.get("id"), team_id):
+                    return await ack()
                 if not (await authorization_ready(self)) or not self._is_interactive_user_authorized(user.get("id", ""), channel_id=channel.get("id", ""), user_name=user.get("name", "unknown"), team_id=team_id):
                     logger.warning("[Slack] Unauthorized plugin '%s' click by %s - ignoring", plugin_name, user.get("id"))
                     return await ack()  # same gate as the built-in buttons; still ack so Slack won't retry
@@ -3912,6 +3915,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             team_id = next(iter(self._team_clients))
         client = self._team_clients.get(team_id) if team_id else None
         action = "removed" if removed else "added"
+        if not await self._human_only(user_id, channel_id, team_id):
+            return
         # Hooks fire before the opt-in gate so consumers see every human
         # reaction. getattr: tests build adapters via object.__new__.
         reaction_handler = getattr(self, "_reaction_handler", None)
@@ -4100,6 +4105,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         team_id = self._event_team_id(event, body, install_set=getattr(self, "_team_clients", None))
         try:
             client = self._team_clients.get(team_id) if team_id else None
+            if not await self._human_only(event.get("user_id"), channel_id, team_id):
+                return
             info_resp = await (client or self._get_client(channel_id)).files_info(file=file_id)
         except Exception as exc:
             detail = self._describe_slack_api_error(
@@ -4553,6 +4560,81 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                     "so a retry or edit can re-drive the turn", self.name, _ts)
             raise
 
+    def _peer_acl_enabled(self) -> bool:
+        return "allowed_peer_bot_ids" in (self.config.extra or {})
+
+    def peer_bot_allowed(self, user_id: str, channel_id: str, chat_type: str) -> bool:
+        """Veto broad gateway grants too. Event provenance is checked at Slack ingress."""
+        ids = self.config.extra.get("allowed_peer_bot_ids")
+        return (
+            isinstance(ids, list) and user_id in ids
+            and all(isinstance(uid, str) and _SLACK_USER_ID.fullmatch(uid) for uid in ids)
+            and self._slack_allow_bots() == "mentions" and chat_type == "group"
+            and isinstance(channel_id, str) and bool(re.fullmatch(r"C[A-Z0-9]{8,}", channel_id))
+            and channel_id in self._slack_allowed_channels()
+            and user_id not in self._team_bot_user_ids.values())
+
+    async def _verified_bot(self, user_id: str, channel: str, team: str) -> Optional[bool]:
+        """The legacy bot cache conflates lookup failure with a human verdict."""
+        if not isinstance(user_id, str) or not _SLACK_USER_ID.fullmatch(user_id):
+            return None
+        try:
+            payload = await self._users_info_payload(user_id, channel, team)
+        except Exception as exc:
+            logger.debug("[Slack] Cannot verify sender: %s", exc)
+            return None
+        user = payload.get("user")
+        if (payload.get("ok") is not True or not isinstance(user, dict)
+                or user.get("id") != user_id or user.get("deleted")
+                or not isinstance(user.get("is_bot"), bool)):
+            return None
+        name, bot = self._parse_users_info(payload, user_id)
+        if bot and (not user["is_bot"] or user.get("team_id") != team):
+            return None
+        key = (team, user_id)
+        self._user_name_cache[key] = name
+        self._user_is_bot_cache[key] = bot
+        for cache in (self._user_name_cache, self._user_is_bot_cache):
+            self._trim_oldest_dict_entries(cache, self._USER_NAME_CACHE_MAX)
+        return bot
+
+    async def _human_only(self, user_id: str, channel: str, team: str) -> bool:
+        if not self._peer_acl_enabled():
+            return True
+        return await self._verified_bot(user_id, channel, team) is False
+
+    def _direct_peer_message(self, event: dict, body: Optional[dict], team: str) -> bool:
+        # _event_team_id can infer a sole installation even for foreign or absent hints.
+        own = self._team_bot_user_ids.get(team)
+        if (team not in self._team_clients or not re.fullmatch(r"T[A-Z0-9]{8,}", team)
+                or not _SLACK_USER_ID.fullmatch(own or "")
+                or not self.peer_bot_allowed(event["user"], event.get("channel"), "group")):
+            return False
+        hints = [event.get(k) for k in ("team", "team_id", "user_team", "source_team")]
+        hints.extend((body or {}).get(k) for k in ("team_id", "team", "context_team_id"))
+        for auth in (body or {}).get("authorizations") or []:
+            if not isinstance(auth, dict) or auth.get("user_id", own) != own:
+                return False
+            hints.append(auth.get("team_id"))
+        profile = event.get("bot_profile") or {}
+        if not isinstance(profile, dict):
+            return False
+        hints.append(profile.get("team_id"))
+        if team not in hints or any(h and h != team for h in hints):
+            return False
+        # Native app_mention omits channel_type and is never delivered for DMs.
+        default_type = "channel" if event.get("type") == "app_mention" else None
+        if (event.get("type") not in ("message", "app_mention")
+                or not isinstance(event.get("text", ""), str)
+                or event.get("channel_type", default_type) not in ("channel", "group")
+                or event.get("subtype") not in (None, "", "bot_message")
+                or not isinstance(event.get("ts"), str)
+                or not re.fullmatch(r"[0-9]+[.][0-9]+", event["ts"])
+                or any(event.get(k) for k in ("files", "attachments", "edited", "_slack_changed_event_ts",
+                                              "_hermes_force_process", "_hermes_reaction"))):
+            return False
+        return f"<@{own}>" in _slack_mention_detection_text(event)
+
     async def _drop_bot_sender(self, event: dict) -> bool:
         """allow_bots gate: ``none`` drops all bot posts (default), ``mentions`` those not
         @mentioning us, ``all`` accepts — own posts always drop (echo loops). Unlabeled events
@@ -4612,7 +4694,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             logger.info("[Slack] Ignoring event with no authenticated workspace: type=%s channel=%s",
                         event.get("type"), event.get("channel", ""))
             return None
-        if event_ts and self._dedup.is_duplicate(self._workspace_event_id(dedup_team_id, event_ts)):
+        # Neither companion may consume the shared timestamp before peer verification.
+        defer_claim = event.get("type") in ("message", "app_mention") and self._peer_acl_enabled()
+        event_id = self._workspace_event_id(dedup_team_id, event_ts) if event_ts else ""
+        if event_id and (self._dedup.contains(event_id) if defer_claim else self._dedup.is_duplicate(event_id)):
             return None
         channel_id = event.get("channel", "")
         if self._is_ignored_channel(channel_id):
@@ -4639,7 +4724,22 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 "[Slack] Ignoring DM from external-org user %s (team %s) in %s",
                 event.get("user"), author_team, channel_id)
             return None
-        if await self._drop_bot_sender(event):
+        if self._peer_acl_enabled():
+            bot = await self._verified_bot(event.get("user"), channel_id, dedup_team_id)
+            if bot is None:
+                return None
+            if bot:
+                if not self._direct_peer_message(event, payload, dedup_team_id):
+                    return None
+                # Carry users.info evidence through early auth and final source construction,
+                # even for client_msg_id posts and after a cache eviction.
+                event = dict(event, user_profile={"is_bot": True})
+            elif self._event_declares_bot_sender(event):
+                return None
+            # Another delivery may have claimed it during users.info.
+            if defer_claim and self._dedup.is_duplicate(event_id):
+                return None
+        elif await self._drop_bot_sender(event):
             return None
         # Edits were normalized above so an @mention added by edit can wake the bot once;
         # the normalized event retains the edited message's own subtype.
@@ -4772,6 +4872,13 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         sender_is_bot = self._event_declares_bot_sender(event) or bool(
             user_id and not event.get("client_msg_id") and await self._resolve_user_is_bot(
                 user_id, chat_id=channel_id, team_id=team_id))
+        strict_peer = sender_is_bot and self._peer_acl_enabled()
+        if strict_peer:
+            mention = f"<@{self._team_bot_user_ids[team_id]}>"
+            for value in (text, original_text):
+                stripped = value.replace(mention, "").strip()
+                if stripped.startswith("!") or MessageEvent(text=stripped).is_command():
+                    return
         if await authorization_ready(self) and self._early_reject_unauthorized(
                 user_id, channel_id, is_dm, thread_id=thread_ts, is_bot=sender_is_bot):
             return
@@ -4826,6 +4933,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 routing_text, bot_uid, channel_id=channel_id, opens_own_session=thread_ts == ts,
                 channel_thread_followup=is_thread_reply and not is_dm,
                 addressed=is_one_to_one_dm or is_mentioned or is_command_text or force_process))
+        if strict_peer:
+            msg_event.allow_gateway_control = False
         # React only when directly addressed; MPIMs are shared, so they need a
         # mention like any channel.
         if (is_one_to_one_dm or is_mentioned) and self._reactions_enabled():
@@ -5398,6 +5507,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         user_name = body.get("user", {}).get("name", "unknown")
         user_id = body.get("user", {}).get("id", "")
 
+        if not await self._human_only(user_id, channel_id, team_id):
+            return None
         if not (await authorization_ready(self)) or not self._is_interactive_user_authorized(user_id, channel_id=channel_id, user_name=user_name, team_id=team_id):
             logger.warning("[Slack] Unauthorized model picker click by %s - ignoring", user_id)
             return
@@ -5693,6 +5804,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         auth_kwargs: dict[str, Any] = {"channel_id": channel_id, "user_name": user_name}
         if team_scoped:
             auth_kwargs["team_id"] = team_id
+        if not await self._human_only(user_id, channel_id, team_id):
+            return None
         if not (await authorization_ready(self)) or not self._is_interactive_user_authorized(user_id, **auth_kwargs):
             logger.warning(
                 "[Slack] Unauthorized %s click by %s - ignoring", kind, user_id)
@@ -6257,6 +6370,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         user_id = command.get("user_id", "")
         channel_id = command.get("channel_id", "")
         team_id = command.get("team_id", "")
+        if not await self._human_only(user_id, channel_id, team_id):
+            return
         if team_id and channel_id:
             self._remember_channel_team(channel_id, team_id)
         text = slash_command_text(command)

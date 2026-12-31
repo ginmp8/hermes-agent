@@ -5557,3 +5557,244 @@ class TestNonConversationalSubtypeAllowlist:
         for event in events:
             accepted = await adapter._prefilter_inbound(event, None)
             assert accepted is not None and accepted[0]["channel"] == "C_FREE", event.get("subtype")
+
+
+@pytest.fixture
+def exact_peer(adapter):
+    adapter.config.extra.update(allow_bots="mentions", allowed_channels=["C00000001"],
+                                allowed_peer_bot_ids=["U00000002"])
+    adapter._team_clients["T00000001"] = adapter._app.client
+    adapter._team_bot_user_ids["T00000001"] = adapter._bot_user_id = "U00000001"
+    adapter._app.client.users_info.side_effect = lambda user: {"ok": True, "user": {
+        "id": user, "team_id": "T00000001", "is_bot": user != "W00000004"}}
+    adapter._early_reject_unauthorized = MagicMock(return_value=False)
+    return dict(type="message", user="U00000002", team="T00000001", channel="C00000001",
+                channel_type="channel", ts="1720000000.000001", text="<@U00000001> hello")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,config", [
+    ({"user": "U00000003"}, {}), ({"user": None, "bot_id": "B00000001"}, {}),
+    ({"user": "A00000002"}, {}), ({"user": "U00000001"}, {"allowed_peer_bot_ids": ["U00000001"]}),
+    ({"channel": "C00000002"}, {}), ({"channel_type": "im"}, {}),
+    ({"team": "T00000002"}, {}), ({"user_team": "T00000002"}, {}),
+    ({"team": ""}, {}), ({"ts": ""}, {}), ({"ts": "bogus"}, {}),
+    ({"text": "<@U00000001> @file:foo\n/reset"}, {}),
+    ({"text": "<@U00000001> hello", "_hermes_force_process": True}, {}),
+    ({"text": "<@U00000008> hello"}, {}), ({"type": "block_actions"}, {}),
+    ({"user": "U00000003", "client_msg_id": "looks-human"}, {}),
+    ({"files": [{"id": "F123"}]}, {}),
+    ({"text": "hey Hermes"}, {"mention_patterns": ["Hermes"]}),
+    ({"text": "passive", "_hermes_force_process": True}, {}),
+    ({"text": "<@U00000001> /status"}, {}), ({"text": "!reset <@U00000001>"}, {}),
+    ({}, {"allowed_channels": []}), ({}, {"allow_bots": "all"}),
+    *[({}, {"allowed_peer_bot_ids": value}) for value in
+      ([], None, "U00000002", ["U00000002", "@alias"], ["U00000002", "A123"])],
+])
+async def test_exact_peer_rejected_before_auth(adapter, exact_peer, change, config):
+    adapter.config.extra.update(config)
+    await adapter._handle_slack_message({**exact_peer, **change})
+    adapter._early_reject_unauthorized.assert_not_called()
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user,bot", [("U00000002", True), ("W00000004", False)])
+async def test_exact_peer_delivery_once(adapter, exact_peer, user, bot):
+    event = dict(exact_peer, user=user, client_msg_id="synthetic")
+    await adapter._handle_slack_message(event)
+    await adapter._handle_slack_message(dict(event, type="app_mention"))
+    adapter.handle_message.assert_awaited_once()
+    assert adapter.handle_message.call_args.args[0].source.is_bot is bot
+    assert adapter._early_reject_unauthorized.call_args.kwargs["is_bot"] is bot
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_native_command(adapter, exact_peer):
+    await adapter._handle_slash_command(dict(user_id=exact_peer["user"], channel_id=exact_peer["channel"],
+                                             team_id=exact_peer["team"], command="/status"))
+    adapter._early_reject_unauthorized.assert_not_called()
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", [
+    {}, {"id": "U00000002"}, {"id": "U00000003", "is_bot": True, "team_id": "T00000001"},
+    {"id": "U00000002", "is_bot": True, "team_id": "T00000002"},
+])
+async def test_exact_peer_unverified(adapter, exact_peer, result):
+    adapter._app.client.users_info.side_effect = None
+    adapter._app.client.users_info.return_value = {"ok": True, "user": result}
+    await adapter._handle_slack_message(exact_peer)
+    adapter._early_reject_unauthorized.assert_not_called()
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_secondary_workspace_and_edit_replay(adapter, exact_peer):
+    adapter._bot_user_id = "U00000009"
+    event = dict(exact_peer, bot_id="B00000002", text="hello", blocks=[
+        {"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [
+            {"type": "user", "user_id": "U00000001"}]}]}])
+    await adapter._handle_slack_message(event)
+    await adapter._handle_slack_message(dict(event, subtype="message_changed", message=event,
+                                              ts="1720000000.000002"))
+    adapter.handle_message.assert_awaited_once()
+    message = adapter.handle_message.call_args.args[0]
+    assert message.source.is_bot and not message.allow_gateway_control
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_file_and_action(adapter, exact_peer):
+    channel, user = exact_peer["channel"], exact_peer["user"]
+    await adapter._handle_slack_file_shared(dict(channel_id=channel, user_id=user, file_id="F123"))
+    adapter._app.client.files_info.assert_not_awaited()
+    adapter._is_interactive_user_authorized = MagicMock(return_value=True)
+    body = {"channel": {"id": channel}, "user": {"id": user}, "team_id": exact_peer["team"]}
+    assert await adapter._begin_interaction(AsyncMock(), body, {}, "approval") is None
+    adapter._is_interactive_user_authorized.assert_not_called()
+
+
+def test_exact_peer_veto_before_gateway_grants(adapter, exact_peer, monkeypatch):
+    runner = object.__new__(GatewayRunner)
+    runner.adapters = {Platform.SLACK: adapter}
+    source = adapter.build_source(chat_id=exact_peer["channel"], chat_type="group",
+                                  user_id=exact_peer["user"], is_bot=True)
+    assert runner._is_user_authorized(source)
+    monkeypatch.setenv("SLACK_ALLOW_ALL_USERS", "true")
+    adapter.config.extra["group_allowed_chats"] = [exact_peer["channel"]]
+    for user in ("U00000003", None):
+        source.user_id = user
+        assert not runner._is_user_authorized(source)
+    source.user_id = exact_peer["user"]
+    adapter.config.extra["allowed_peer_bot_ids"] = []
+    assert not runner._is_user_authorized(source)
+    source.is_bot = False
+    assert runner._is_user_authorized(source)
+    source.is_bot = True
+    del adapter.config.extra["allowed_peer_bot_ids"]
+    assert runner._is_user_authorized(source)
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_verified_w_id_and_conflicting_envelope(adapter, exact_peer):
+    adapter.config.extra["allowed_peer_bot_ids"] = ["W00000002"]
+    event = dict(exact_peer, user="W00000002")
+    await adapter._handle_slack_message(event, {"team_id": "T00000002"})
+    adapter._early_reject_unauthorized.assert_not_called()
+    await adapter._handle_slack_message(dict(event, ts="1720000000.000002"))
+    adapter.handle_message.assert_awaited_once()
+    assert adapter.handle_message.call_args.args[0].source.is_bot
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_human_native_command_with_empty_acl(adapter, exact_peer):
+    adapter.config.extra["allowed_peer_bot_ids"] = []
+    await adapter._handle_slash_command(dict(user_id="W00000004", channel_id=exact_peer["channel"],
+                                             team_id=exact_peer["team"], command="/status"))
+    adapter.handle_message.assert_awaited_once()
+    message = adapter.handle_message.call_args.args[0]
+    assert message.is_command() and not message.source.is_bot
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_unknown_lookup_and_reaction(adapter, exact_peer):
+    adapter._reaction_handler = AsyncMock()
+    await adapter._handle_slack_reaction({
+        "user": exact_peer["user"], "reaction": "wave",
+        "item": {"type": "message", "channel": exact_peer["channel"], "ts": exact_peer["ts"]}})
+    adapter._reaction_handler.assert_not_awaited()
+    adapter._app.client.users_info.side_effect = TimeoutError()
+    await adapter._handle_slack_message(exact_peer)
+    adapter._early_reject_unauthorized.assert_not_called()
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_cannot_submit_modal(adapter, exact_peer):
+    card = SimpleNamespace(user_id=exact_peer["user"], team_id=exact_peer["team"], submit=MagicMock())
+    adapter._live_vault_code_card = MagicMock(return_value=card)
+    body = {"user": {"id": exact_peer["user"]}, "team_id": exact_peer["team"]}
+    from plugins.platforms.slack.adapter_vault_code import _BLOCK_ID, _INPUT_ACTION
+    view = {"state": {"values": {_BLOCK_ID: {_INPUT_ACTION: {"value": "synthetic"}}}}}
+    await adapter._handle_vault_code_submit(AsyncMock(), body, view)
+    card.submit.assert_not_called()
+
+
+@pytest.fixture
+def peer_mention_body(exact_peer):
+    # Slack's app_mention example supplies workspace identity on the envelope.
+    event = {key: exact_peer[key] for key in ("user", "text", "ts", "channel")}
+    event.update(type="app_mention", event_ts=event["ts"])
+    return {"type": "event_callback", "team_id": exact_peer["team"], "event": event,
+            "authorizations": [{"team_id": exact_peer["team"], "user_id": "U00000001", "is_bot": True}]}
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_native_envelope(adapter, peer_mention_body, exact_peer):
+    await adapter._handle_slack_message(peer_mention_body["event"], peer_mention_body)
+    adapter.handle_message.assert_awaited_once()
+    assert adapter.handle_message.call_args.args[0].source.is_bot
+    await adapter._handle_slack_message(exact_peer)
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [
+    {"type": "message"}, {"channel_type": "mpim"}, {"channel_type": "im"},
+    {"channel_type": None}, {"channel": "D00000001"}, {"channel": "G00000001"},
+    {"channel": "C00000002"}, {"team": "T00000002"}, {"user": "U00000003"},
+    {"text": "passive"}, {"text": "<@U00000001> !reset"},
+])
+async def test_exact_peer_envelope_denials(adapter, peer_mention_body, change):
+    adapter.config.extra["allowed_channels"].extend(["D00000001", "G00000001"])
+    peer_mention_body["event"].update(change)
+    await adapter._handle_slack_message(peer_mention_body["event"], peer_mention_body)
+    adapter._early_reject_unauthorized.assert_not_called()
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_rejected_mention_does_not_claim_message(adapter, peer_mention_body, exact_peer):
+    peer_mention_body["authorizations"][0]["user_id"] = "U00000009"
+    await adapter._handle_slack_message(peer_mention_body["event"], peer_mention_body)
+    adapter.handle_message.assert_not_awaited()
+    await adapter._handle_slack_message(exact_peer)
+    await adapter._handle_slack_message(exact_peer)
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["missing_channel_type", "foreign_authorization"])
+async def test_exact_peer_rejected_message_does_not_claim_mention(
+        adapter, peer_mention_body, exact_peer, invalid):
+    message = exact_peer.copy()
+    body = dict(peer_mention_body, event=message)
+    if invalid == "missing_channel_type":
+        del message["channel_type"]
+    else:
+        body["authorizations"] = [dict(body["authorizations"][0], team_id="T00000002")]
+    await adapter._handle_slack_message(message, body)
+    adapter._early_reject_unauthorized.assert_not_called()
+    adapter.handle_message.assert_not_awaited()
+    for _ in range(2):
+        await adapter._handle_slack_message(peer_mention_body["event"], peer_mention_body)
+    adapter.handle_message.assert_awaited_once()
+    assert adapter.handle_message.call_args.args[0].source.is_bot
+
+
+@pytest.mark.asyncio
+async def test_exact_peer_concurrent_companions(adapter, peer_mention_body, exact_peer):
+    lookup = adapter._app.client.users_info.side_effect
+    barrier = asyncio.Barrier(2)
+
+    async def concurrent_lookup(user):
+        await asyncio.wait_for(barrier.wait(), timeout=2)
+        return lookup(user)
+
+    adapter._app.client.users_info.side_effect = concurrent_lookup
+    await asyncio.gather(
+        adapter._handle_slack_message(exact_peer),
+        adapter._handle_slack_message(peer_mention_body["event"], peer_mention_body))
+    adapter.handle_message.assert_awaited_once()
+    assert adapter.handle_message.call_args.args[0].source.is_bot

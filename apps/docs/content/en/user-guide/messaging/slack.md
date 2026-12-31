@@ -777,6 +777,23 @@ How `mentions` mode gates:
 
 For strict multi-bot deployments, pair with `require_mention: true` and `strict_mention: true` — see the smoke-check profile below.
 
+#### Restrict peers by bot user ID
+
+Set this on the profile that owns the Slack connection. Omit `allowed_peer_bot_ids` to keep the existing `allow_bots` behavior.
+
+```yaml
+platforms:
+  slack:
+    extra:
+      allow_bots: mentions
+      allowed_channels: ["C00000001"]
+      allowed_peer_bot_ids: ["U00000002"]
+```
+
+Use a YAML list of exact Slack **bot user IDs** (`U…` or `W…`) verified in the receiving workspace. Handles, bot IDs (`B…`), app IDs (`A…`) and wildcards are invalid. An empty or malformed list, any mode except `mentions`, or no allowed channel blocks all peers. The existing channel allowlist also applies to people.
+
+Peers can send a new message in a listed `C…` channel with a native mention of this workspace’s Hermes bot. Custom phrases, previous mentions, edits, DMs, files, attachments, reactions, actions and commands do not qualify. This mode requires `users:read` to distinguish bots from people. If Slack cannot verify the sender, Hermes drops the event, including human events during a lookup failure. Verified people retain the usual authorization rules.
+
 ### Treating your own app's user-token posts as human (`api_human_users`)
 
 A message posted through the Web API with a **user token** (`xoxp-`) is
